@@ -1,0 +1,687 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use iced::keyboard;
+use iced::widget::{
+    button, column, container, image, row, scrollable, svg, text, text_input, Column, Space,
+};
+use iced::widget::operation;
+use iced::window;
+use iced::{Alignment, Color, Element, Fill, Subscription, Task, Theme};
+
+use crate::config::Config;
+use crate::desktop_entry::{scan_desktop_entries, DesktopEntry};
+use crate::icon::is_svg;
+use crate::search::SearchEngine;
+use crate::theme::{
+    accent_text_style, description_text_style, main_container_style,
+    scrollbar_style, search_input_style, separator_style, ThemeColors,
+};
+use crate::window_manager::{self, HyprWindow};
+
+const ICON_SIZE: f32 = 32.0;
+const SEARCH_BAR_HEIGHT: f32 = 76.0;
+const WINDOW_TITLE: &str = "Rauncher";
+
+// ─── Items unificados para la lista de resultados ───────────────────────────
+
+/// Tipo de resultado en la lista.
+#[derive(Debug, Clone)]
+pub enum LaunchItem {
+    /// Una aplicación .desktop
+    App {
+        entry_index: usize,
+        is_running: bool,
+    },
+    /// Una ventana abierta en Hyprland
+    Window {
+        title: String,
+        class: String,
+        address: String,
+        icon_path: Option<PathBuf>,
+    },
+    /// Ejecutar un comando directamente
+    Command {
+        exec: String,
+    },
+}
+
+// ─── Estado ─────────────────────────────────────────────────────────────────
+
+pub struct App {
+    config: Config,
+    colors: ThemeColors,
+    entries: Vec<DesktopEntry>,
+    search_engine: SearchEngine,
+    query: String,
+    /// Items para mostrar (apps + ventanas + comando)
+    items: Vec<LaunchItem>,
+    selected_index: usize,
+    running_apps: HashSet<String>,
+    hypr_windows: Vec<HyprWindow>,
+    on_hyprland: bool,
+}
+
+// ─── Mensajes ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    QueryChanged(String),
+    Launch(usize),
+    Submit,
+    KeyPressed(keyboard::Key, keyboard::Modifiers),
+    Escape,
+}
+
+// ─── Implementación ─────────────────────────────────────────────────────────
+
+impl App {
+    pub fn new() -> (Self, Task<Message>) {
+        let config = Config::load();
+        let colors = ThemeColors::from_config(&config);
+        let on_hyprland = window_manager::is_hyprland();
+
+        let entries = scan_desktop_entries(
+            &config.search.extra_directories,
+            &config.search.exclude_patterns,
+            config.search.include_terminal_apps,
+        );
+
+        let search_engine = SearchEngine::new();
+        log::info!("Se encontraron {} aplicaciones.", entries.len());
+
+        let running_apps = window_manager::get_running_apps();
+        let hypr_windows = if on_hyprland {
+            window_manager::get_hyprland_windows()
+        } else {
+            Vec::new()
+        };
+
+        if on_hyprland {
+            window_manager::setup_hyprland_float_fallback(
+                config.window.width as u32,
+                SEARCH_BAR_HEIGHT as u32,
+            );
+        }
+
+        let app = Self {
+            config,
+            colors,
+            entries,
+            search_engine,
+            query: String::new(),
+            items: Vec::new(),
+            selected_index: 0,
+            running_apps,
+            hypr_windows,
+            on_hyprland,
+        };
+
+        let focus_task = operation::focus("search-input");
+        (app, focus_task)
+    }
+
+    /// Construye la lista unificada de items: Apps + Ventanas + Comando.
+    fn build_items(&self) -> Vec<LaunchItem> {
+        if self.query.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let mut items = Vec::new();
+        let query_lower = self.query.to_lowercase();
+
+        // ─── Ventanas abiertas (calcular primero para ajustar cuántas apps mostrar)
+        let mut window_items: Vec<LaunchItem> = Vec::new();
+        if self.on_hyprland {
+            let matching_windows: Vec<&HyprWindow> = self
+                .hypr_windows
+                .iter()
+                .filter(|w| {
+                    w.title.to_lowercase().contains(&query_lower)
+                        || w.class.to_lowercase().contains(&query_lower)
+                })
+                .collect();
+
+            for win in matching_windows.iter().take(5) {
+                window_items.push(LaunchItem::Window {
+                    title: win.title.clone(),
+                    class: win.class.clone(),
+                    address: win.address.clone(),
+                    icon_path: win.icon_path.clone(),
+                });
+            }
+        }
+
+        // ─── Apps ─────────────────────────────────────────────────────────
+        // Si hay ventanas abiertas, limitar apps para que quepan ambas secciones
+        let max_apps = if !window_items.is_empty() {
+            // Reservar espacio para las ventanas: máximo 5 apps cuando hay ventanas
+            self.config.behavior.max_results.min(5)
+        } else {
+            self.config.behavior.max_results
+        };
+
+        let app_results = self
+            .search_engine
+            .search(&self.query, &self.entries, max_apps);
+
+        for result in &app_results {
+            let entry = &self.entries[result.index];
+            let is_running = window_manager::is_app_running(
+                &entry.exec,
+                &entry.name,
+                entry.startup_wm_class.as_deref(),
+                &self.running_apps,
+            );
+            items.push(LaunchItem::App {
+                entry_index: result.index,
+                is_running,
+            });
+        }
+
+        // ─── Agregar ventanas ─────────────────────────────────────────────
+        items.extend(window_items);
+
+        // ─── Comando directo ──────────────────────────────────────────────
+        if !self.query.trim().is_empty() && app_results.len() <= 3 {
+            items.push(LaunchItem::Command {
+                exec: self.query.trim().to_string(),
+            });
+        }
+
+        items
+    }
+
+    fn target_height(&self) -> f32 {
+        if self.query.is_empty() {
+            SEARCH_BAR_HEIGHT
+        } else if self.items.is_empty() {
+            SEARCH_BAR_HEIGHT + 1.0 + 56.0
+        } else {
+            // Contar items + headers de sección
+            let has_apps = self.items.iter().any(|i| matches!(i, LaunchItem::App { .. }));
+            let has_windows = self.items.iter().any(|i| matches!(i, LaunchItem::Window { .. }));
+            let has_cmd = self.items.iter().any(|i| matches!(i, LaunchItem::Command { .. }));
+            let section_count = has_apps as usize + has_windows as usize + has_cmd as usize;
+
+            let item_height = 52.0;
+            let header_height = 28.0;
+            let items_height = self.items.len() as f32 * item_height
+                + section_count as f32 * header_height
+                + 16.0;
+            let total = SEARCH_BAR_HEIGHT + 1.0 + items_height;
+            total.min(self.config.window.height)
+        }
+    }
+
+    fn resize_window(&self) -> Task<Message> {
+        let width = self.config.window.width;
+        let height = self.target_height();
+
+        if self.on_hyprland {
+            window_manager::resize_hyprland(width as u32, height as u32);
+        }
+
+        window::latest()
+            .and_then(move |id| window::resize(id, iced::Size::new(width, height)))
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::QueryChanged(query) => {
+                self.query = query;
+
+                // Refrescar estado
+                self.running_apps = window_manager::get_running_apps();
+                if self.on_hyprland {
+                    self.hypr_windows = window_manager::get_hyprland_windows();
+                }
+
+                self.items = self.build_items();
+                self.selected_index = 0;
+                self.resize_window()
+            }
+
+            Message::Submit => {
+                if !self.items.is_empty() {
+                    let idx = self.selected_index;
+                    return self.update(Message::Launch(idx));
+                }
+                Task::none()
+            }
+
+            Message::Launch(item_index) => {
+                if let Some(item) = self.items.get(item_index).cloned() {
+                    Self::debug_log(&format!("Launch: {:?}", item));
+                    self.execute_item(&item);
+                }
+                if self.config.behavior.close_on_launch {
+                    iced::exit()
+                } else {
+                    Task::none()
+                }
+            }
+
+            Message::KeyPressed(key, _modifiers) => match key {
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                    if !self.items.is_empty() {
+                        self.selected_index =
+                            (self.selected_index + 1).min(self.items.len() - 1);
+                    }
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                    self.selected_index = self.selected_index.saturating_sub(1);
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                    if !self.items.is_empty() {
+                        self.selected_index =
+                            (self.selected_index + 1) % self.items.len();
+                    }
+                    Task::none()
+                }
+                _ => Task::none(),
+            },
+
+            Message::Escape => iced::exit(),
+        }
+    }
+
+    /// Escribe log directo a archivo para debug (env_logger no hace flush antes de exit).
+    fn debug_log(msg: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/rauncher-action.log")
+        {
+            let _ = writeln!(f, "{}", msg);
+            let _ = f.flush();
+        }
+    }
+
+    /// Ejecuta un item según su tipo.
+    fn execute_item(&self, item: &LaunchItem) {
+        match item {
+            LaunchItem::App { entry_index, is_running } => {
+                let entry = &self.entries[*entry_index];
+
+                Self::debug_log(&format!(
+                    "LAUNCH App: name='{}' exec='{}' wm_class={:?} is_running={} on_hyprland={}",
+                    entry.name, entry.exec, entry.startup_wm_class, is_running, self.on_hyprland
+                ));
+
+                // Si ya está corriendo en Hyprland, enfocar la ventana existente
+                if *is_running && self.on_hyprland {
+                    Self::debug_log(&format!(">>> Intentando enfocar '{}'", entry.name));
+                    let focused = window_manager::try_focus_existing_window(
+                        &entry.exec,
+                        &entry.name,
+                        entry.startup_wm_class.as_deref(),
+                    );
+                    Self::debug_log(&format!(">>> try_focus retornó: {}", focused));
+                    if focused {
+                        Self::debug_log(">>> ÉXITO: ventana enfocada, NO se lanza nueva");
+                        return;
+                    }
+                    Self::debug_log(">>> FALLÓ: lanzando nueva instancia");
+                }
+
+                Self::debug_log(&format!(">>> spawn_command: {}", entry.exec_command()));
+                self.spawn_command(&entry.exec_command());
+            }
+
+            LaunchItem::Window { title, address, .. } => {
+                Self::debug_log(&format!("LAUNCH Window: '{}' ({})", title, address));
+                window_manager::focus_window_by_address(address);
+            }
+
+            LaunchItem::Command { exec } => {
+                Self::debug_log(&format!("LAUNCH Command: {}", exec));
+                self.spawn_command(exec);
+            }
+        }
+    }
+
+    fn spawn_command(&self, cmd: &str) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if parts.is_empty() {
+            return;
+        }
+
+        let program = parts[0];
+        let args = &parts[1..];
+
+        match std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => log::info!("Lanzado: {}", cmd),
+            Err(e) => log::error!("Error al lanzar '{}': {}", cmd, e),
+        }
+    }
+
+    // ─── Vista ──────────────────────────────────────────────────────────────
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let border_radius = self.config.window.border_radius;
+        let has_items = !self.items.is_empty();
+        let has_query = !self.query.is_empty();
+
+        // ─── Barra de búsqueda ────────────────────────────────────────────
+        let search_icon = text("\u{1F50D}")
+            .size(self.config.font.input_size * 0.85)
+            .style(accent_text_style(&self.colors));
+
+        let search_field = text_input(
+            &self.config.behavior.placeholder,
+            &self.query,
+        )
+        .id("search-input")
+        .on_input(Message::QueryChanged)
+        .on_submit(Message::Submit)
+        .padding([12, 8])
+        .size(self.config.font.input_size)
+        .style(search_input_style(&self.colors));
+
+        let search_row = row![search_icon, search_field]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .padding([18, 20]);
+
+        // ─── Contenido ───────────────────────────────────────────────────
+        let content: Element<'_, Message> = if has_items {
+            let separator = container(Space::new())
+                .width(Fill)
+                .height(1)
+                .style(separator_style(&self.colors));
+
+            let results_column = self.build_results_view();
+
+            let results_list = scrollable(results_column)
+                .style(scrollbar_style(&self.colors))
+                .height(Fill);
+
+            column![search_row, separator, results_list].into()
+        } else if has_query {
+            let separator = container(Space::new())
+                .width(Fill)
+                .height(1)
+                .style(separator_style(&self.colors));
+
+            let no_results = container(
+                text("Sin resultados")
+                    .size(self.config.font.size)
+                    .style(description_text_style(&self.colors)),
+            )
+            .center_x(Fill)
+            .padding([20, 0]);
+
+            column![search_row, separator, no_results].into()
+        } else {
+            column![search_row].into()
+        };
+
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .style(main_container_style(&self.colors, border_radius))
+            .into()
+    }
+
+    /// Construye la columna de resultados con headers de sección.
+    fn build_results_view(&self) -> Column<'_, Message> {
+        let mut col = Column::new().spacing(2).padding([4, 8]);
+        // Separar items por tipo
+        let apps: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::App { .. }))
+            .collect();
+
+        let windows: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::Window { .. }))
+            .collect();
+
+        let commands: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::Command { .. }))
+            .collect();
+
+        // ─── Sección: Apps ────────────────────────────────────────────────
+        if !apps.is_empty() {
+            col = col.push(self.section_header("Apps"));
+            for (idx, item) in &apps {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        // ─── Sección: Ventanas ────────────────────────────────────────────
+        if !windows.is_empty() {
+            col = col.push(self.section_header("Ventanas"));
+            for (idx, item) in &windows {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        // ─── Sección: Comando ─────────────────────────────────────────────
+        if !commands.is_empty() {
+            col = col.push(self.section_header("Comando"));
+            for (idx, item) in &commands {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        col
+    }
+
+    /// Header de sección (ej: "Apps", "Ventanas", "Comando").
+    fn section_header<'a>(&'a self, label: &'a str) -> Element<'a, Message> {
+        container(
+            text(label)
+                .size(11.0)
+                .style(description_text_style(&self.colors)),
+        )
+        .padding([4, 12])
+        .into()
+    }
+
+    /// Renderiza un item individual.
+    fn view_item<'a>(&'a self, index: usize, item: &'a LaunchItem) -> Element<'a, Message> {
+        let is_selected = index == self.selected_index;
+        let border_radius = self.config.window.border_radius;
+
+        let item_content: Element<'_, Message> = match item {
+            LaunchItem::App { entry_index, is_running } => {
+                let entry = &self.entries[*entry_index];
+                let icon = self.make_icon(entry.icon_path.as_ref(), &entry.name);
+
+                let name = text(&entry.name).size(self.config.font.size);
+                let txt: Element<'_, Message> = if self.config.behavior.show_description {
+                    if let Some(ref comment) = entry.comment {
+                        let desc = text(comment)
+                            .size(self.config.font.description_size)
+                            .style(description_text_style(&self.colors));
+                        column![name, desc].spacing(2).into()
+                    } else {
+                        column![name].into()
+                    }
+                } else {
+                    column![name].into()
+                };
+
+                let running_dot: Element<'_, Message> = if *is_running {
+                    let dot_color = Color::from_rgb(0.30, 0.85, 0.40);
+                    container(Space::new())
+                        .width(8)
+                        .height(8)
+                        .style(move |_: &Theme| container::Style {
+                            background: Some(iced::Background::Color(dot_color)),
+                            border: iced::Border { radius: 4.0.into(), ..Default::default() },
+                            ..Default::default()
+                        })
+                        .into()
+                } else {
+                    Space::new().width(0).height(0).into()
+                };
+
+                row![icon, Space::new().width(10), txt, Space::new().width(Fill).height(1), running_dot, Space::new().width(8)]
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+
+            LaunchItem::Window { title, icon_path, class, .. } => {
+                let icon = self.make_icon(icon_path.as_ref(), class);
+
+                // Truncar título largo
+                let display_title = if title.len() > 55 {
+                    format!("{}...", &title[..52])
+                } else {
+                    title.clone()
+                };
+
+                let title_text = text(display_title).size(self.config.font.size);
+
+                row![icon, Space::new().width(10), title_text]
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+
+            LaunchItem::Command { exec } => {
+                let cmd_icon = container(
+                    text(">_")
+                        .size(ICON_SIZE * 0.45)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+
+                let cmd_text = text(exec).size(self.config.font.size);
+
+                row![cmd_icon, Space::new().width(10), cmd_text]
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+        };
+
+        // Estilo del botón: seleccionado = acento, hover = sutil
+        let hover_color = self.colors.item_hover;
+        let sel_color = self.colors.item_selected;
+        let text_color = self.colors.item_text;
+        let radius = border_radius;
+
+        button(item_content)
+            .on_press(Message::Launch(index))
+            .padding([6, 10])
+            .width(Fill)
+            .style(move |_: &Theme, status: button::Status| {
+                let bg = if is_selected {
+                    sel_color
+                } else {
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => hover_color,
+                        _ => Color::TRANSPARENT,
+                    }
+                };
+                button::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    text_color,
+                    border: iced::Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: (radius * 0.5).into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .into()
+    }
+
+    /// Crea un widget de icono (SVG/PNG o placeholder con inicial).
+    fn make_icon<'a>(&'a self, path: Option<&PathBuf>, fallback_name: &str) -> Element<'a, Message> {
+        match path {
+            Some(p) => {
+                if is_svg(p) {
+                    svg(svg::Handle::from_path(p))
+                        .width(ICON_SIZE)
+                        .height(ICON_SIZE)
+                        .into()
+                } else {
+                    image(image::Handle::from_path(p))
+                        .width(ICON_SIZE)
+                        .height(ICON_SIZE)
+                        .into()
+                }
+            }
+            None => {
+                let ch = fallback_name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+
+                container(
+                    text(ch)
+                        .size(ICON_SIZE * 0.5)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                })
+                .into()
+            }
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
+            } => Some(Message::Escape),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::ArrowDown), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::ArrowUp), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::ArrowUp), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::Tab), modifiers,
+            )),
+            _ => None,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        String::from(WINDOW_TITLE)
+    }
+}

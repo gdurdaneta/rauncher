@@ -1,0 +1,32 @@
+[package]
+name = "rauncher"
+version = "0.1.0"
+edition = "2021"
+description = "Un lanzador de aplicaciones personalizable para Linux"
+authors = ["Gera"]
+
+[dependencies]
+# GUI Framework (con soporte de imágenes PNG/SVG)
+iced = { version = "0.14", features = ["tokio", "image", "svg"] }
+
+# Configuración
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Búsqueda fuzzy
+fuzzy-matcher = "0.3"
+
+# Directorios del sistema
+dirs = "6"
+
+# JSON (para parsear hyprctl)
+serde_json = "1"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
