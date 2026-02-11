@@ -284,7 +284,17 @@ impl App {
                 _ => Task::none(),
             },
 
-            Message::Escape => iced::exit(),
+            Message::Escape => {
+                // Primero limpiar la búsqueda; si ya está vacía, cerrar
+                if self.query.is_empty() {
+                    iced::exit()
+                } else {
+                    self.query.clear();
+                    self.items.clear();
+                    self.selected_index = 0;
+                    self.resize_window()
+                }
+            }
         }
     }
 
@@ -304,31 +314,9 @@ impl App {
     /// Ejecuta un item según su tipo.
     fn execute_item(&self, item: &LaunchItem) {
         match item {
-            LaunchItem::App { entry_index, is_running } => {
+            LaunchItem::App { entry_index, .. } => {
                 let entry = &self.entries[*entry_index];
-
-                Self::debug_log(&format!(
-                    "LAUNCH App: name='{}' exec='{}' wm_class={:?} is_running={} on_hyprland={}",
-                    entry.name, entry.exec, entry.startup_wm_class, is_running, self.on_hyprland
-                ));
-
-                // Si ya está corriendo en Hyprland, enfocar la ventana existente
-                if *is_running && self.on_hyprland {
-                    Self::debug_log(&format!(">>> Intentando enfocar '{}'", entry.name));
-                    let focused = window_manager::try_focus_existing_window(
-                        &entry.exec,
-                        &entry.name,
-                        entry.startup_wm_class.as_deref(),
-                    );
-                    Self::debug_log(&format!(">>> try_focus retornó: {}", focused));
-                    if focused {
-                        Self::debug_log(">>> ÉXITO: ventana enfocada, NO se lanza nueva");
-                        return;
-                    }
-                    Self::debug_log(">>> FALLÓ: lanzando nueva instancia");
-                }
-
-                Self::debug_log(&format!(">>> spawn_command: {}", entry.exec_command()));
+                Self::debug_log(&format!("LAUNCH App (nueva ventana): name='{}' exec='{}'", entry.name, entry.exec));
                 self.spawn_command(&entry.exec_command());
             }
 
@@ -339,7 +327,11 @@ impl App {
 
             LaunchItem::Command { exec } => {
                 Self::debug_log(&format!("LAUNCH Command: {}", exec));
-                self.spawn_command(exec);
+                if let Some(ref term) = self.config.behavior.command_terminal {
+                    self.spawn_command_in_terminal(term, exec);
+                } else {
+                    self.spawn_command(exec);
+                }
             }
         }
     }
@@ -362,6 +354,49 @@ impl App {
         {
             Ok(_) => log::info!("Lanzado: {}", cmd),
             Err(e) => log::error!("Error al lanzar '{}': {}", cmd, e),
+        }
+    }
+
+    /// Abre el comando en el terminal configurado (ej: Blackbox).
+    /// Usa bash -c 'cmd; exec bash' para que la ventana permanezca abierta.
+    fn spawn_command_in_terminal(&self, terminal: &str, cmd: &str) {
+        if cmd.trim().is_empty() {
+            return;
+        }
+        // bash -c 'cmd; exec bash' asegura que el terminal se quede abierto
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+        let base = std::path::Path::new(&shell)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bash");
+        let wrapped = format!("{} -c '{}; exec {}'", base, cmd.trim().replace('\'', "'\\''"), base);
+        let result = std::process::Command::new(terminal)
+            .args(["-c", &wrapped])
+            .spawn();
+        match result {
+            Ok(_) => log::info!("Comando en {}: {}", terminal, cmd),
+            Err(e) => {
+                log::error!("Error al abrir en {}: {}", terminal, e);
+                let alt = if terminal == "blackbox-terminal" {
+                    "blackbox"
+                } else if terminal == "blackbox" {
+                    "blackbox-terminal"
+                } else {
+                    terminal
+                };
+                if alt != terminal {
+                    let wrapped2 = format!("{} -c '{}; exec {}'", base, cmd.trim().replace('\'', "'\\''"), base);
+                    if std::process::Command::new(alt)
+                        .args(["-c", &wrapped2])
+                        .spawn()
+                        .is_ok()
+                    {
+                        log::info!("Comando lanzado en {} (alternativo)", alt);
+                        return;
+                    }
+                }
+                self.spawn_command(cmd);
+            }
         }
     }
 
@@ -659,6 +694,10 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         keyboard::listen().filter_map(|event| match event {
+            // PRIMERO: ignorar cualquier tecla que produzca texto (evita cierre con asdf/zxcv etc)
+            keyboard::Event::KeyPressed { text: Some(t), .. } if !t.trim().is_empty() => None,
+            keyboard::Event::KeyPressed { key: keyboard::Key::Character(_), .. } => None,
+            keyboard::Event::KeyPressed { key: keyboard::Key::Unidentified, .. } => None,
             keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
             } => Some(Message::Escape),

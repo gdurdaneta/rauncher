@@ -59,6 +59,9 @@ pub struct BehaviorConfig {
     pub show_description: bool,
     pub close_on_launch: bool,
     pub placeholder: String,
+    /// Si se especifica, los comandos (ej: "ls /home") se abren en este terminal.
+    /// Ejemplo: "blackbox-terminal" o "blackbox"
+    pub command_terminal: Option<String>,
 }
 
 /// Configuración de búsqueda
@@ -133,6 +136,7 @@ impl Default for BehaviorConfig {
             show_description: true,
             close_on_launch: true,
             placeholder: "Buscar...".into(),
+            command_terminal: Some("blackbox-terminal".into()),
         }
     }
 }
