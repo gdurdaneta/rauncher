@@ -14,8 +14,6 @@ pub struct DesktopEntry {
     pub comment: Option<String>,
     /// Comando a ejecutar
     pub exec: String,
-    /// Nombre del ícono (campo original del .desktop)
-    pub icon_name: Option<String>,
     /// Ruta resuelta al archivo de icono (PNG/SVG)
     pub icon_path: Option<PathBuf>,
     /// Categorías de la aplicación
@@ -80,15 +78,15 @@ impl DesktopEntry {
             return None;
         }
 
-        let icon_name = fields.get("Icon").cloned();
-        let icon_path = icon_name.as_deref().and_then(icon::resolve_icon);
+        let icon_path = fields
+            .get("Icon")
+            .and_then(|s| icon::resolve_icon(s.as_str()));
 
         Some(DesktopEntry {
             name,
             generic_name: fields.get("GenericName").cloned(),
             comment: fields.get("Comment").cloned(),
             exec,
-            icon_name,
             icon_path,
             categories: fields
                 .get("Categories")

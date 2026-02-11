@@ -26,10 +26,12 @@ A fast, customizable application launcher for Linux built in Rust. Inspired by m
 ## Build
 
 ```bash
+make
+# o
 cargo build --release
 ```
 
-The binary will be at `target/release/rauncher`.
+El binario estará en `target/release/rauncher`. **Siempre usa release** (nunca debug).
 
 ## Usage
 

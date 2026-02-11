@@ -1,4 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
+fn icon_cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
+    ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Tamaños de icono a buscar, en orden de preferencia (de mayor a menor).
 const ICON_SIZES: &[&str] = &["128x128", "96x96", "64x64", "48x48", "scalable", "256x256"];
@@ -29,13 +38,25 @@ pub fn resolve_icon(icon_name: &str) -> Option<PathBuf> {
         return None;
     }
 
+    if let Ok(cache) = icon_cache().lock() {
+        if let Some(cached) = cache.get(icon_name) {
+            return cached.clone();
+        }
+    }
+
+    let result = resolve_icon_impl(icon_name);
+
+    if let Ok(mut cache) = icon_cache().lock() {
+        cache.insert(icon_name.to_string(), result.clone());
+    }
+    result
+}
+
+fn resolve_icon_impl(icon_name: &str) -> Option<PathBuf> {
     // Si ya es una ruta absoluta, verificar que exista
     let as_path = Path::new(icon_name);
     if as_path.is_absolute() {
-        if as_path.exists() {
-            return Some(as_path.to_path_buf());
-        }
-        return None;
+        return as_path.exists().then(|| as_path.to_path_buf());
     }
 
     // Buscar en pixmaps (muchas apps dejan su icono aquí)

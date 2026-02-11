@@ -8,6 +8,7 @@ use iced::widget::{
 use iced::widget::operation;
 use iced::window;
 use iced::{Alignment, Color, Element, Fill, Subscription, Task, Theme};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::desktop_entry::{scan_desktop_entries, DesktopEntry};
@@ -60,6 +61,8 @@ pub struct App {
     running_apps: HashSet<String>,
     hypr_windows: Vec<HyprWindow>,
     on_hyprland: bool,
+    /// Throttle: no refrescar hyprctl/proc más de cada 80ms al escribir
+    last_refresh: Option<Instant>,
 }
 
 // ─── Mensajes ───────────────────────────────────────────────────────────────
@@ -115,6 +118,7 @@ impl App {
             running_apps,
             hypr_windows,
             on_hyprland,
+            last_refresh: Some(Instant::now()),
         };
 
         let focus_task = operation::focus("search-input");
@@ -230,13 +234,15 @@ impl App {
         match message {
             Message::QueryChanged(query) => {
                 self.query = query;
-
-                // Refrescar estado
-                self.running_apps = window_manager::get_running_apps();
-                if self.on_hyprland {
-                    self.hypr_windows = window_manager::get_hyprland_windows();
+                let throttle = Duration::from_millis(80);
+                let should_refresh = self.last_refresh.map_or(true, |t| t.elapsed() >= throttle);
+                if should_refresh {
+                    self.running_apps = window_manager::get_running_apps();
+                    if self.on_hyprland {
+                        self.hypr_windows = window_manager::get_hyprland_windows();
+                    }
+                    self.last_refresh = Some(Instant::now());
                 }
-
                 self.items = self.build_items();
                 self.selected_index = 0;
                 self.resize_window()
@@ -279,6 +285,26 @@ impl App {
                         self.selected_index =
                             (self.selected_index + 1) % self.items.len();
                     }
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::Home) => {
+                    self.selected_index = 0;
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::End) => {
+                    self.selected_index = self.items.len().saturating_sub(1);
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::PageDown) => {
+                    if !self.items.is_empty() {
+                        let jump = 5.min(self.items.len() - 1);
+                        self.selected_index =
+                            (self.selected_index + jump).min(self.items.len() - 1);
+                    }
+                    Task::none()
+                }
+                keyboard::Key::Named(keyboard::key::Named::PageUp) => {
+                    self.selected_index = self.selected_index.saturating_sub(5);
                     Task::none()
                 }
                 _ => Task::none(),
@@ -715,6 +741,26 @@ impl App {
                 key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, ..
             } => Some(Message::KeyPressed(
                 keyboard::Key::Named(keyboard::key::Named::Tab), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Home), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::Home), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::End), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::End), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::PageDown), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::PageDown), modifiers,
+            )),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::PageUp), modifiers, ..
+            } => Some(Message::KeyPressed(
+                keyboard::Key::Named(keyboard::key::Named::PageUp), modifiers,
             )),
             _ => None,
         })

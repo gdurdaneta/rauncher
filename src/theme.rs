@@ -1,4 +1,4 @@
-use iced::widget::{button, container, scrollable, text, text_input};
+use iced::widget::{container, scrollable, text, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 use crate::config::{parse_hex_color, Config};
@@ -92,37 +92,6 @@ pub fn separator_style(
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(colors.separator)),
         ..Default::default()
-    }
-}
-
-// ─── Items de resultado ─────────────────────────────────────────────────────
-
-pub fn result_item_style(
-    colors: &ThemeColors,
-    is_selected: bool,
-    border_radius: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style + '_ {
-    let radius = border_radius;
-    move |_theme: &Theme, status: button::Status| {
-        let bg = if is_selected {
-            colors.item_selected
-        } else {
-            match status {
-                button::Status::Hovered | button::Status::Pressed => colors.item_hover,
-                _ => Color::TRANSPARENT,
-            }
-        };
-
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: colors.item_text,
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: (radius * 0.5).into(),
-            },
-            ..Default::default()
-        }
     }
 }
 
