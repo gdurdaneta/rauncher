@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod desktop_entry;
+mod history;
 mod icon;
 mod search;
 mod theme;
@@ -13,8 +14,23 @@ use iced::Theme;
 /// Altura inicial: solo la barra de búsqueda.
 const INITIAL_HEIGHT: f32 = 76.0;
 
-fn app_theme(_app: &App) -> Theme {
-    Theme::CatppuccinMocha
+fn app_theme(app: &App) -> Theme {
+    if app.config().behavior.theme_auto && is_dark_theme() {
+        Theme::CatppuccinMocha
+    } else if app.config().behavior.theme_auto {
+        Theme::CatppuccinLatte
+    } else {
+        Theme::CatppuccinMocha
+    }
+}
+
+fn is_dark_theme() -> bool {
+    if let Ok(v) = std::env::var("COLORFGBG") {
+        if let Some(fg) = v.split(';').next().and_then(|s| s.parse::<u8>().ok()) {
+            return fg <= 7;
+        }
+    }
+    true
 }
 
 fn main() -> iced::Result {

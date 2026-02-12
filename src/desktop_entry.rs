@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use crate::icon;
 
 /// Representa una entrada .desktop parseada.
@@ -203,58 +205,43 @@ pub fn scan_desktop_entries(
         }
     }
 
-    let mut entries: Vec<DesktopEntry> = Vec::new();
-    let mut seen_names: HashMap<String, usize> = HashMap::new();
-
+    let mut paths = Vec::new();
     for dir in &search_dirs {
         if !dir.exists() {
             continue;
         }
-
-        let read_dir = match std::fs::read_dir(dir) {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-
-            if let Some(desktop_entry) = DesktopEntry::from_file(&path) {
-                if desktop_entry.no_display || desktop_entry.hidden {
-                    continue;
-                }
-
-                if !include_terminal && desktop_entry.terminal {
-                    continue;
-                }
-
-                let should_exclude = exclude_patterns.iter().any(|pattern| {
-                    desktop_entry
-                        .name
-                        .to_lowercase()
-                        .contains(&pattern.to_lowercase())
-                        || desktop_entry
-                            .exec
-                            .to_lowercase()
-                            .contains(&pattern.to_lowercase())
-                });
-
-                if should_exclude {
-                    continue;
-                }
-
-                let name_lower = desktop_entry.name.to_lowercase();
-                if let Some(idx) = seen_names.get(&name_lower) {
-                    entries[*idx] = desktop_entry;
-                } else {
-                    seen_names.insert(name_lower, entries.len());
-                    entries.push(desktop_entry);
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
+                    paths.push(p);
                 }
             }
+        }
+    }
+
+    let parsed: Vec<DesktopEntry> = paths
+        .par_iter()
+        .filter_map(|path| DesktopEntry::from_file(path))
+        .filter(|e| !e.no_display && !e.hidden)
+        .filter(|e| include_terminal || !e.terminal)
+        .filter(|e| {
+            !exclude_patterns.iter().any(|pattern| {
+                e.name.to_lowercase().contains(&pattern.to_lowercase())
+                    || e.exec.to_lowercase().contains(&pattern.to_lowercase())
+            })
+        })
+        .collect();
+
+    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    let mut entries: Vec<DesktopEntry> = Vec::new();
+    for desktop_entry in parsed {
+        let name_lower = desktop_entry.name.to_lowercase();
+        if let Some(idx) = seen_names.get(&name_lower) {
+            entries[*idx] = desktop_entry;
+        } else {
+            seen_names.insert(name_lower, entries.len());
+            entries.push(desktop_entry);
         }
     }
 

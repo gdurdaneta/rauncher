@@ -3,6 +3,30 @@ use fuzzy_matcher::FuzzyMatcher;
 
 use crate::desktop_entry::DesktopEntry;
 
+/// Verifica si query es subsecuencia de name (ej: "ff" → "firefox").
+fn matches_initials(name: &str, query: &str) -> bool {
+    if query.is_empty() || name.is_empty() {
+        return false;
+    }
+    let n: Vec<char> = name.chars().collect();
+    let mut j = 0;
+    for qc in query.chars() {
+        let mut found = false;
+        while j < n.len() {
+            if n[j] == qc {
+                j += 1;
+                found = true;
+                break;
+            }
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resultado de búsqueda con puntuación.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -53,16 +77,18 @@ impl SearchEngine {
                 let name_lower = entry.name.to_lowercase();
 
                 let matches = if is_short {
-                    // Query corta: solo prefijo del nombre
+                    // Query corta: prefijo O iniciales (ej: "ff" → Firefox)
                     name_lower.starts_with(&query_lower)
+                        || matches_initials(&name_lower, &query_lower)
+                        || matches_initials(&entry.exec.to_lowercase(), &query_lower)
                 } else {
-                    // Query larga: substring en nombre, exec, keywords, categorías
                     let exec_lower = entry.exec.to_lowercase();
                     let search_lower = entry.search_text().to_lowercase();
 
                     name_lower.contains(&query_lower)
                         || exec_lower.contains(&query_lower)
                         || search_lower.contains(&query_lower)
+                        || matches_initials(&name_lower, &query_lower)
                 };
 
                 if !matches {
@@ -80,6 +106,8 @@ impl SearchEngine {
                     200
                 } else if name_lower.contains(&query_lower) {
                     100
+                } else if matches_initials(&name_lower, &query_lower) {
+                    150
                 } else {
                     0
                 };

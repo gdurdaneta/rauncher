@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Configuración completa del lanzador
@@ -62,6 +63,8 @@ pub struct BehaviorConfig {
     /// Si se especifica, los comandos (ej: "ls /home") se abren en este terminal.
     /// Ejemplo: "blackbox-terminal" o "blackbox"
     pub command_terminal: Option<String>,
+    /// Detectar tema oscuro/claro según COLORFGBG o preferencias del sistema
+    pub theme_auto: bool,
 }
 
 /// Configuración de búsqueda
@@ -71,6 +74,19 @@ pub struct SearchConfig {
     pub extra_directories: Vec<String>,
     pub exclude_patterns: Vec<String>,
     pub include_terminal_apps: bool,
+    /// Cache de desktop entries: segundos de validez (0 = desactivado)
+    pub entries_cache_seconds: u64,
+    /// Alias: "alias" -> "comando o URL"
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
+    /// URL para búsqueda web (? algo). {} = término buscado
+    pub web_search_url: String,
+    /// Habilitar búsqueda de archivos con fd (debe estar instalado)
+    pub file_search: bool,
+    /// Directorios para fd (vacío = $HOME)
+    pub file_search_dirs: Vec<String>,
+    /// Máximo de archivos en resultados
+    pub file_search_max: usize,
 }
 
 // ─── Defaults ───────────────────────────────────────────────────────────────
@@ -137,6 +153,7 @@ impl Default for BehaviorConfig {
             close_on_launch: true,
             placeholder: "Buscar...".into(),
             command_terminal: Some("blackbox-terminal".into()),
+            theme_auto: true,
         }
     }
 }
@@ -147,6 +164,17 @@ impl Default for SearchConfig {
             extra_directories: vec![],
             exclude_patterns: vec![],
             include_terminal_apps: false,
+            entries_cache_seconds: 300,
+            aliases: {
+                let mut m = HashMap::new();
+                m.insert("g".into(), "https://google.com".into());
+                m.insert("yt".into(), "https://youtube.com".into());
+                m
+            },
+            web_search_url: "https://www.google.com/search?q={}".into(),
+            file_search: true,
+            file_search_dirs: vec![],
+            file_search_max: 5,
         }
     }
 }

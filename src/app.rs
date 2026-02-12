@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use iced::keyboard;
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::desktop_entry::{scan_desktop_entries, DesktopEntry};
+use crate::history::{self, HistoryEntry};
 use crate::icon::is_svg;
 use crate::search::SearchEngine;
 use crate::theme::{
@@ -29,22 +30,25 @@ const WINDOW_TITLE: &str = "Rauncher";
 /// Tipo de resultado en la lista.
 #[derive(Debug, Clone)]
 pub enum LaunchItem {
-    /// Una aplicación .desktop
     App {
         entry_index: usize,
         is_running: bool,
     },
-    /// Una ventana abierta en Hyprland
     Window {
         title: String,
         class: String,
         address: String,
         icon_path: Option<PathBuf>,
     },
-    /// Ejecutar un comando directamente
-    Command {
-        exec: String,
-    },
+    Command { exec: String },
+    /// Calculadora: = 2+2
+    Calculator { expr: String, result: String },
+    /// Búsqueda web: ? algo
+    WebSearch { query: String, url: String },
+    /// Alias configurado: g → google.com
+    Alias { alias: String, target: String },
+    /// Archivo encontrado con fd
+    File { path: PathBuf, name: String },
 }
 
 // ─── Estado ─────────────────────────────────────────────────────────────────
@@ -61,8 +65,8 @@ pub struct App {
     running_apps: HashSet<String>,
     hypr_windows: Vec<HyprWindow>,
     on_hyprland: bool,
-    /// Throttle: no refrescar hyprctl/proc más de cada 80ms al escribir
     last_refresh: Option<Instant>,
+    launch_history: VecDeque<HistoryEntry>,
 }
 
 // ─── Mensajes ───────────────────────────────────────────────────────────────
@@ -74,6 +78,40 @@ pub enum Message {
     Submit,
     KeyPressed(keyboard::Key, keyboard::Modifiers),
     Escape,
+}
+
+fn item_to_history(item: &LaunchItem, entries: &[DesktopEntry]) -> Option<(String, String, bool)> {
+    match item {
+        LaunchItem::App { entry_index, .. } => {
+            let e = entries.get(*entry_index)?;
+            Some((e.name.clone(), e.exec_command(), true))
+        }
+        LaunchItem::Command { exec } if !exec.trim().is_empty() => {
+            Some((exec.clone(), exec.clone(), false))
+        }
+        LaunchItem::Alias { alias, target } => Some((alias.clone(), target.clone(), false)),
+        LaunchItem::WebSearch { query, url } => Some((query.clone(), url.clone(), false)),
+        _ => None,
+    }
+}
+
+fn run_fd_search(query: &str, dirs: &[String], max: usize) -> Vec<(PathBuf, String)> {
+    let output = std::process::Command::new("fd")
+        .args(["--type", "f", "--max-results", &max.to_string(), query])
+        .args(dirs)
+        .output();
+    let mut results = Vec::new();
+    if let Ok(o) = output {
+        if o.status.success() {
+            for line in std::str::from_utf8(&o.stdout).unwrap_or("").lines() {
+                let p = PathBuf::from(line.trim());
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()).map(String::from) {
+                    results.push((p, name));
+                }
+            }
+        }
+    }
+    results
 }
 
 // ─── Implementación ─────────────────────────────────────────────────────────
@@ -119,22 +157,64 @@ impl App {
             hypr_windows,
             on_hyprland,
             last_refresh: Some(Instant::now()),
+            launch_history: history::load(),
         };
 
         let focus_task = operation::focus("search-input");
         (app, focus_task)
     }
 
-    /// Construye la lista unificada de items: Apps + Ventanas + Comando.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Construye la lista unificada de items.
     fn build_items(&self) -> Vec<LaunchItem> {
-        if self.query.trim().is_empty() {
+        let query = self.query.trim();
+        if query.is_empty() {
             return Vec::new();
         }
-
+        let query_lower = query.to_lowercase();
         let mut items = Vec::new();
-        let query_lower = self.query.to_lowercase();
 
-        // ─── Ventanas abiertas (calcular primero para ajustar cuántas apps mostrar)
+        // ─── Alias (ej: g → google.com) ────────────────────────────────────
+        if let Some(target) = self.config.search.aliases.get(&query_lower) {
+            items.push(LaunchItem::Alias {
+                alias: query.to_string(),
+                target: target.clone(),
+            });
+        }
+
+        // ─── Calculadora (= 2+2) ───────────────────────────────────────────
+        if query.starts_with('=') {
+            let expr = query[1..].trim();
+            if !expr.is_empty() {
+                if let Ok(v) = meval::eval_str(expr) {
+                    items.push(LaunchItem::Calculator {
+                        expr: expr.to_string(),
+                        result: format!("{}", v),
+                    });
+                }
+            }
+        }
+
+        // ─── Búsqueda web (? algo) ──────────────────────────────────────────
+        if query.starts_with('?') {
+            let q = query[1..].trim();
+            if !q.is_empty() {
+                let url = self
+                    .config
+                    .search
+                    .web_search_url
+                    .replace("{}", &urlencoding::encode(q));
+                items.push(LaunchItem::WebSearch {
+                    query: q.to_string(),
+                    url: url.clone(),
+                });
+            }
+        }
+
+        // ─── Ventanas abiertas ──────────────────────────────────────────────
         let mut window_items: Vec<LaunchItem> = Vec::new();
         if self.on_hyprland {
             let matching_windows: Vec<&HyprWindow> = self
@@ -156,18 +236,33 @@ impl App {
             }
         }
 
-        // ─── Apps ─────────────────────────────────────────────────────────
-        // Si hay ventanas abiertas, limitar apps para que quepan ambas secciones
-        let max_apps = if !window_items.is_empty() {
-            // Reservar espacio para las ventanas: máximo 5 apps cuando hay ventanas
-            self.config.behavior.max_results.min(5)
+        // ─── Apps (saltear si es calculadora, web o alias exacto) ──────────
+        let show_apps = !query.starts_with('=') && !query.starts_with('?');
+        let app_results = if show_apps {
+            let max_apps = if !window_items.is_empty() {
+                self.config.behavior.max_results.min(5)
+            } else {
+                self.config.behavior.max_results
+            };
+            let mut results = self.search_engine.search(query, &self.entries, max_apps);
+            // Priorizar apps del historial
+            results.sort_by(|a, b| {
+                let a_in_history = self.launch_history.iter().any(|h| {
+                    h.is_app && self.entries[a.index].name.to_lowercase() == h.key.to_lowercase()
+                });
+                let b_in_history = self.launch_history.iter().any(|h| {
+                    h.is_app && self.entries[b.index].name.to_lowercase() == h.key.to_lowercase()
+                });
+                match (a_in_history, b_in_history) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => b.score.cmp(&a.score),
+                }
+            });
+            results
         } else {
-            self.config.behavior.max_results
+            Vec::new()
         };
-
-        let app_results = self
-            .search_engine
-            .search(&self.query, &self.entries, max_apps);
 
         for result in &app_results {
             let entry = &self.entries[result.index];
@@ -186,10 +281,25 @@ impl App {
         // ─── Agregar ventanas ─────────────────────────────────────────────
         items.extend(window_items);
 
+        // ─── Búsqueda de archivos (fd) ────────────────────────────────────
+        if show_apps && self.config.search.file_search && query.len() >= 2 {
+            let dirs: Vec<String> = if self.config.search.file_search_dirs.is_empty() {
+                vec![std::env::var("HOME").unwrap_or_else(|_| ".".into())]
+            } else {
+                self.config.search.file_search_dirs.clone()
+            };
+            for (path, name) in run_fd_search(query, &dirs, self.config.search.file_search_max) {
+                items.push(LaunchItem::File {
+                    path,
+                    name,
+                });
+            }
+        }
+
         // ─── Comando directo ──────────────────────────────────────────────
-        if !self.query.trim().is_empty() && app_results.len() <= 3 {
+        if show_apps && app_results.len() <= 3 && !query.starts_with('=') && !query.starts_with('?') {
             items.push(LaunchItem::Command {
-                exec: self.query.trim().to_string(),
+                exec: query.to_string(),
             });
         }
 
@@ -206,7 +316,14 @@ impl App {
             let has_apps = self.items.iter().any(|i| matches!(i, LaunchItem::App { .. }));
             let has_windows = self.items.iter().any(|i| matches!(i, LaunchItem::Window { .. }));
             let has_cmd = self.items.iter().any(|i| matches!(i, LaunchItem::Command { .. }));
-            let section_count = has_apps as usize + has_windows as usize + has_cmd as usize;
+            let has_calc = self.items.iter().any(|i| matches!(i, LaunchItem::Calculator { .. }));
+            let has_web = self.items.iter().any(|i| matches!(i, LaunchItem::WebSearch { .. }));
+            let has_alias = self.items.iter().any(|i| matches!(i, LaunchItem::Alias { .. }));
+            let has_files = self.items.iter().any(|i| matches!(i, LaunchItem::File { .. }));
+            let section_count = [has_apps, has_windows, has_cmd, has_calc, has_web, has_alias, has_files]
+                .iter()
+                .filter(|&&x| x)
+                .count();
 
             let item_height = 52.0;
             let header_height = 28.0;
@@ -259,6 +376,9 @@ impl App {
             Message::Launch(item_index) => {
                 if let Some(item) = self.items.get(item_index).cloned() {
                     Self::debug_log(&format!("Launch: {:?}", item));
+                    if let Some((key, exec, is_app)) = item_to_history(&item, &self.entries) {
+                        history::record(&mut self.launch_history, key, exec, is_app);
+                    }
                     self.execute_item(&item);
                 }
                 if self.config.behavior.close_on_launch {
@@ -342,15 +462,13 @@ impl App {
         match item {
             LaunchItem::App { entry_index, .. } => {
                 let entry = &self.entries[*entry_index];
-                Self::debug_log(&format!("LAUNCH App (nueva ventana): name='{}' exec='{}'", entry.name, entry.exec));
+                Self::debug_log(&format!("LAUNCH App: name='{}'", entry.name));
                 self.spawn_command(&entry.exec_command());
             }
-
             LaunchItem::Window { title, address, .. } => {
-                Self::debug_log(&format!("LAUNCH Window: '{}' ({})", title, address));
+                Self::debug_log(&format!("LAUNCH Window: '{}'", title));
                 window_manager::focus_window_by_address(address);
             }
-
             LaunchItem::Command { exec } => {
                 Self::debug_log(&format!("LAUNCH Command: {}", exec));
                 if let Some(ref term) = self.config.behavior.command_terminal {
@@ -358,6 +476,28 @@ impl App {
                 } else {
                     self.spawn_command(exec);
                 }
+            }
+            LaunchItem::Calculator { result, .. } => {
+                if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(result)) {
+                    log::warn!("No se pudo copiar al portapapeles: {}", e);
+                }
+            }
+            LaunchItem::WebSearch { url, .. } => {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+            LaunchItem::Alias { target, .. } => {
+                if target.starts_with("http") {
+                    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                } else {
+                    if let Some(ref term) = self.config.behavior.command_terminal {
+                        self.spawn_command_in_terminal(term, target);
+                    } else {
+                        self.spawn_command(target);
+                    }
+                }
+            }
+            LaunchItem::File { path, .. } => {
+                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
             }
         }
     }
@@ -519,6 +659,58 @@ impl App {
             .filter(|(_, i)| matches!(i, LaunchItem::Command { .. }))
             .collect();
 
+        let calculators: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::Calculator { .. }))
+            .collect();
+
+        let web_searches: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::WebSearch { .. }))
+            .collect();
+
+        let aliases: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::Alias { .. }))
+            .collect();
+
+        let files: Vec<(usize, &LaunchItem)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, LaunchItem::File { .. }))
+            .collect();
+
+        // ─── Sección: Alias ────────────────────────────────────────────────
+        if !aliases.is_empty() {
+            col = col.push(self.section_header("Alias"));
+            for (idx, item) in &aliases {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        // ─── Sección: Calculadora ───────────────────────────────────────────
+        if !calculators.is_empty() {
+            col = col.push(self.section_header("Calculadora"));
+            for (idx, item) in &calculators {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        // ─── Sección: Búsqueda web ──────────────────────────────────────────
+        if !web_searches.is_empty() {
+            col = col.push(self.section_header("Búsqueda web"));
+            for (idx, item) in &web_searches {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
         // ─── Sección: Apps ────────────────────────────────────────────────
         if !apps.is_empty() {
             col = col.push(self.section_header("Apps"));
@@ -531,6 +723,14 @@ impl App {
         if !windows.is_empty() {
             col = col.push(self.section_header("Ventanas"));
             for (idx, item) in &windows {
+                col = col.push(self.view_item(*idx, item));
+            }
+        }
+
+        // ─── Sección: Archivos ─────────────────────────────────────────────
+        if !files.is_empty() {
+            col = col.push(self.section_header("Archivos"));
+            for (idx, item) in &files {
                 col = col.push(self.view_item(*idx, item));
             }
         }
@@ -616,6 +816,116 @@ impl App {
                 row![icon, Space::new().width(10), title_text]
                     .align_y(Alignment::Center)
                     .into()
+            }
+
+            LaunchItem::Calculator { expr, result } => {
+                let calc_icon = container(
+                    text("=")
+                        .size(ICON_SIZE * 0.6)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+                let txt = column![
+                    text(expr).size(self.config.font.size),
+                    text(result).size(self.config.font.description_size).style(accent_text_style(&self.colors)),
+                ]
+                .spacing(2);
+                row![calc_icon, Space::new().width(10), txt].align_y(Alignment::Center).into()
+            }
+
+            LaunchItem::WebSearch { query, url } => {
+                let web_icon = container(
+                    text("🔍")
+                        .size(ICON_SIZE * 0.5)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+                let display_url = if url.len() > 50 { format!("{}...", &url[..47]) } else { url.clone() };
+                row![
+                    web_icon,
+                    Space::new().width(10),
+                    column![
+                        text(format!("Buscar: {}", query)).size(self.config.font.size),
+                        text(display_url).size(self.config.font.description_size).style(description_text_style(&self.colors)),
+                    ]
+                    .spacing(2),
+                ]
+                .align_y(Alignment::Center)
+                .into()
+            }
+
+            LaunchItem::Alias { alias, target } => {
+                let alias_icon = container(
+                    text("⚡")
+                        .size(ICON_SIZE * 0.5)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+                row![
+                    alias_icon,
+                    Space::new().width(10),
+                    column![
+                        text(alias).size(self.config.font.size),
+                        text(target).size(self.config.font.description_size).style(description_text_style(&self.colors)),
+                    ]
+                    .spacing(2),
+                ]
+                .align_y(Alignment::Center)
+                .into()
+            }
+
+            LaunchItem::File { path, name } => {
+                let file_icon = container(
+                    text("📄")
+                        .size(ICON_SIZE * 0.5)
+                        .style(accent_text_style(&self.colors)),
+                )
+                .width(ICON_SIZE)
+                .height(ICON_SIZE)
+                .center_x(ICON_SIZE)
+                .center_y(ICON_SIZE)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+                let display_path = path.display().to_string();
+                let short = if display_path.len() > 45 { format!("...{}", &display_path[display_path.len()-42..]) } else { display_path };
+                row![
+                    file_icon,
+                    Space::new().width(10),
+                    column![
+                        text(name).size(self.config.font.size),
+                        text(short).size(self.config.font.description_size).style(description_text_style(&self.colors)),
+                    ]
+                    .spacing(2),
+                ]
+                .align_y(Alignment::Center)
+                .into()
             }
 
             LaunchItem::Command { exec } => {
