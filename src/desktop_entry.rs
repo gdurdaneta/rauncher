@@ -125,14 +125,16 @@ impl DesktopEntry {
     }
 
     /// Devuelve el comando limpio sin los placeholders de freedesktop.
+    /// (Para display/fallback; para lanzar apps usar exec_argv)
     pub fn exec_command(&self) -> String {
-        let mut cmd = self.exec.clone();
-        for placeholder in &[
-            "%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m",
-        ] {
-            cmd = cmd.replace(placeholder, "");
-        }
-        cmd.trim().to_string()
+        let argv = self.exec_argv();
+        argv.join(" ")
+    }
+
+    /// Parsea el campo Exec según freedesktop y devuelve argv (programa + args).
+    /// Maneja secuencias de escape: \s (espacio), \n, \t, \r, \\, comillas, etc.
+    pub fn exec_argv(&self) -> Vec<String> {
+        parse_desktop_exec(&self.exec)
     }
 
     /// Texto combinado para búsqueda.
@@ -154,6 +156,54 @@ impl DesktopEntry {
 
         parts.join(" ")
     }
+}
+
+/// Parsea el campo Exec de un .desktop según freedesktop.org.
+/// Retorna argv: [programa, arg1, arg2, ...]
+fn parse_desktop_exec(exec: &str) -> Vec<String> {
+    let mut cmd = exec.to_string();
+    // Quitar placeholders
+    for ph in &[
+        "%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m",
+    ] {
+        cmd = cmd.replace(ph, "");
+    }
+    let cmd = cmd.trim();
+
+    let mut argv = Vec::new();
+    let mut arg = String::new();
+    let mut in_quotes = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match (c, in_quotes) {
+            ('"', false) => in_quotes = true,
+            ('"', true) => in_quotes = false,
+            (' ', false) | ('\t', false) => {
+                if !arg.is_empty() {
+                    argv.push(std::mem::take(&mut arg));
+                }
+            }
+            ('\\', _) => {
+                if let Some(next) = chars.next() {
+                    match next {
+                        's' | ' ' => arg.push(' '), // \s o \ + espacio = espacio
+                        'n' => arg.push('\n'),
+                        't' => arg.push('\t'),
+                        'r' => arg.push('\r'),
+                        '"' => arg.push('"'),
+                        '\\' => arg.push('\\'),
+                        _ => arg.push(next),
+                    }
+                }
+            }
+            _ => arg.push(c),
+        }
+    }
+    if !arg.is_empty() {
+        argv.push(arg);
+    }
+    argv
 }
 
 /// Escanea los directorios estándar de aplicaciones y devuelve todas las entradas válidas.

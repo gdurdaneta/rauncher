@@ -67,6 +67,8 @@ pub struct App {
     on_hyprland: bool,
     last_refresh: Option<Instant>,
     launch_history: VecDeque<HistoryEntry>,
+    /// Si el foco está en el input de búsqueda; evita duplicar con AppendToQuery al escribir.
+    search_input_focused: bool,
 }
 
 // ─── Mensajes ───────────────────────────────────────────────────────────────
@@ -74,6 +76,8 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Message {
     QueryChanged(String),
+    /// Caracteres tecleados cuando el foco no está en el input (p.ej. tras usar flechas)
+    AppendToQuery(String),
     Launch(usize),
     Submit,
     KeyPressed(keyboard::Key, keyboard::Modifiers),
@@ -158,6 +162,7 @@ impl App {
             on_hyprland,
             last_refresh: Some(Instant::now()),
             launch_history: history::load(),
+            search_input_focused: true,
         };
 
         let focus_task = operation::focus("search-input");
@@ -335,6 +340,21 @@ impl App {
         }
     }
 
+    fn refresh_items_and_resize(&mut self) -> Task<Message> {
+        let throttle = Duration::from_millis(80);
+        let should_refresh = self.last_refresh.map_or(true, |t| t.elapsed() >= throttle);
+        if should_refresh {
+            self.running_apps = window_manager::get_running_apps();
+            if self.on_hyprland {
+                self.hypr_windows = window_manager::get_hyprland_windows();
+            }
+            self.last_refresh = Some(Instant::now());
+        }
+        self.items = self.build_items();
+        self.selected_index = 0;
+        self.resize_window()
+    }
+
     fn resize_window(&self) -> Task<Message> {
         let width = self.config.window.width;
         let height = self.target_height();
@@ -350,19 +370,19 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::QueryChanged(query) => {
+                self.search_input_focused = true;
                 self.query = query;
-                let throttle = Duration::from_millis(80);
-                let should_refresh = self.last_refresh.map_or(true, |t| t.elapsed() >= throttle);
-                if should_refresh {
-                    self.running_apps = window_manager::get_running_apps();
-                    if self.on_hyprland {
-                        self.hypr_windows = window_manager::get_hyprland_windows();
-                    }
-                    self.last_refresh = Some(Instant::now());
+                self.refresh_items_and_resize()
+            }
+            Message::AppendToQuery(s) => {
+                // Solo añadir si el foco no está en el input (p. ej. tras navegar con flechas).
+                // Así evitamos duplicar caracteres y cierres inesperados al escribir.
+                if !self.search_input_focused && !s.chars().any(|c| c.is_control()) {
+                    self.query.push_str(&s);
+                    self.refresh_items_and_resize()
+                } else {
+                    Task::none()
                 }
-                self.items = self.build_items();
-                self.selected_index = 0;
-                self.resize_window()
             }
 
             Message::Submit => {
@@ -388,47 +408,50 @@ impl App {
                 }
             }
 
-            Message::KeyPressed(key, _modifiers) => match key {
-                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                    if !self.items.is_empty() {
-                        self.selected_index =
-                            (self.selected_index + 1).min(self.items.len() - 1);
+            Message::KeyPressed(key, _modifiers) => {
+                self.search_input_focused = false; // Navegación = foco en la lista
+                match key {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                        if !self.items.is_empty() {
+                            self.selected_index =
+                                (self.selected_index + 1).min(self.items.len() - 1);
+                        }
+                        Task::none()
                     }
-                    Task::none()
-                }
-                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                    self.selected_index = self.selected_index.saturating_sub(1);
-                    Task::none()
-                }
-                keyboard::Key::Named(keyboard::key::Named::Tab) => {
-                    if !self.items.is_empty() {
-                        self.selected_index =
-                            (self.selected_index + 1) % self.items.len();
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                        self.selected_index = self.selected_index.saturating_sub(1);
+                        Task::none()
                     }
-                    Task::none()
-                }
-                keyboard::Key::Named(keyboard::key::Named::Home) => {
-                    self.selected_index = 0;
-                    Task::none()
-                }
-                keyboard::Key::Named(keyboard::key::Named::End) => {
-                    self.selected_index = self.items.len().saturating_sub(1);
-                    Task::none()
-                }
-                keyboard::Key::Named(keyboard::key::Named::PageDown) => {
-                    if !self.items.is_empty() {
-                        let jump = 5.min(self.items.len() - 1);
-                        self.selected_index =
-                            (self.selected_index + jump).min(self.items.len() - 1);
+                    keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                        if !self.items.is_empty() {
+                            self.selected_index =
+                                (self.selected_index + 1) % self.items.len();
+                        }
+                        Task::none()
                     }
-                    Task::none()
+                    keyboard::Key::Named(keyboard::key::Named::Home) => {
+                        self.selected_index = 0;
+                        Task::none()
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::End) => {
+                        self.selected_index = self.items.len().saturating_sub(1);
+                        Task::none()
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::PageDown) => {
+                        if !self.items.is_empty() {
+                            let jump = 5.min(self.items.len() - 1);
+                            self.selected_index =
+                                (self.selected_index + jump).min(self.items.len() - 1);
+                        }
+                        Task::none()
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::PageUp) => {
+                        self.selected_index = self.selected_index.saturating_sub(5);
+                        Task::none()
+                    }
+                    _ => Task::none(),
                 }
-                keyboard::Key::Named(keyboard::key::Named::PageUp) => {
-                    self.selected_index = self.selected_index.saturating_sub(5);
-                    Task::none()
-                }
-                _ => Task::none(),
-            },
+            }
 
             Message::Escape => {
                 // Primero limpiar la búsqueda; si ya está vacía, cerrar
@@ -463,7 +486,7 @@ impl App {
             LaunchItem::App { entry_index, .. } => {
                 let entry = &self.entries[*entry_index];
                 Self::debug_log(&format!("LAUNCH App: name='{}'", entry.name));
-                self.spawn_command(&entry.exec_command());
+                self.spawn_argv(&entry.exec_argv());
             }
             LaunchItem::Window { title, address, .. } => {
                 Self::debug_log(&format!("LAUNCH Window: '{}'", title));
@@ -507,9 +530,17 @@ impl App {
         if parts.is_empty() {
             return;
         }
+        let argv: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        self.spawn_argv(&argv);
+    }
 
-        let program = parts[0];
-        let args = &parts[1..];
+    /// Lanza un proceso con argv ya parseado (para .desktop con rutas con espacios).
+    fn spawn_argv(&self, argv: &[String]) {
+        if argv.is_empty() {
+            return;
+        }
+        let program = &argv[0];
+        let args = &argv[1..];
 
         match std::process::Command::new(program)
             .args(args)
@@ -518,8 +549,8 @@ impl App {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            Ok(_) => log::info!("Lanzado: {}", cmd),
-            Err(e) => log::error!("Error al lanzar '{}': {}", cmd, e),
+            Ok(_) => log::info!("Lanzado: {}", argv.join(" ")),
+            Err(e) => log::error!("Error al lanzar '{}': {}", argv.join(" "), e),
         }
     }
 
@@ -1030,8 +1061,11 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         keyboard::listen().filter_map(|event| match event {
-            // PRIMERO: ignorar cualquier tecla que produzca texto (evita cierre con asdf/zxcv etc)
-            keyboard::Event::KeyPressed { text: Some(t), .. } if !t.trim().is_empty() => None,
+            // Teclas que producen texto: si el input no tiene foco, las manejamos como AppendToQuery.
+            // Excluimos caracteres de control (\r, \n) para no provocar cierre o comportamiento raro.
+            keyboard::Event::KeyPressed { text: Some(t), .. } if !t.trim().is_empty()
+                && !t.chars().any(|c| c.is_control()) =>
+                Some(Message::AppendToQuery(t.to_string())),
             keyboard::Event::KeyPressed { key: keyboard::Key::Character(_), .. } => None,
             keyboard::Event::KeyPressed { key: keyboard::Key::Unidentified, .. } => None,
             keyboard::Event::KeyPressed {
